@@ -4,6 +4,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+### Changed
+- Speed up adjacency in `CellComplex.construct()` by caching the facets shared by cells instead of 3D intersections.
+
+### Deprecated
+- `num_workers` of `CellComplex.construct()` has no effect any more.
+
 ## [0.3.0] - 2025-06-06
 ### Added
 - Unit tests integrated with GitHub Actions workflow (Ubuntu and macOS).

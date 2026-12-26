@@ -46,6 +46,13 @@ jobs:
           conda activate abspy
           pytest tests/ -v
 
+      # The tutorials open an interactive window if pyglet works, which would block the job
+      - name: Remove pyglet
+        shell: bash -l {0}
+        run: |
+          conda activate abspy
+          pip uninstall -y pyglet
+
       - name: Run tutorial_complex.py
         continue-on-error: true
         id: tutorial_complex
