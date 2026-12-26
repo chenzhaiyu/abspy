@@ -71,6 +71,35 @@ def test_construct(simple_complex):
     assert cc.num_planes == 2
 
 
+@pytest.mark.parametrize('num_workers', [0, 2])
+def test_construct_adjacency(num_workers):
+    """Test that the adjacency graph is complete with and without multi-processing."""
+    # three orthogonal planes split the cube into 2 x 2 x 2 cells
+    planes = np.array([[1, 0, 0, -50], [0, 1, 0, -50], [0, 0, 1, -50]])
+    aabbs = np.array([
+        [[50, 0, 0], [50, 100, 100]],
+        [[0, 50, 0], [100, 50, 100]],
+        [[0, 0, 50], [100, 100, 50]],
+    ])
+    initial_bound = np.array([[0, 0, 0], [100, 100, 100]])
+
+    cc = CellComplex(planes, aabbs, initial_bound=initial_bound, build_graph=True, quiet=True)
+    cc.construct(num_workers=num_workers)
+
+    # cells are adjacent if their centres differ along exactly one axis
+    centres = np.array(cc.cell_representatives(location='center'), dtype=float)
+    nodes = list(cc.graph.nodes)
+    expected = {
+        frozenset((nodes[i], nodes[j]))
+        for i in range(len(nodes)) for j in range(i + 1, len(nodes))
+        if np.count_nonzero(~np.isclose(centres[i], centres[j])) == 1
+    }
+
+    assert cc.num_cells == 8
+    assert len(expected) == 12
+    assert {frozenset(edge) for edge in cc.graph.edges} == expected
+
+
 def test_refine_planes(simple_complex):
     """Test plane refinement functionality."""
     cc = simple_complex

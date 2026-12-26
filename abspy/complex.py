@@ -579,30 +579,36 @@ class CellComplex:
         """
         return list(self.graph.nodes).index(query)
 
-    def _intersect_neighbour(self, kwargs):
+    @staticmethod
+    def _intersect_neighbour(kwargs):
         """
         Intersection test between partitioned cells and neighbouring cell.
         Implemented for multi-processing across all neighbours.
 
+        The result is returned rather than written to the graph, because a worker process
+        only holds a copy of the graph and its changes would be lost.
+
         Parameters
         ----------
-        kwargs: (int, Polyhedron object, Polyhedron object, Polyhedron object)
-            (neighbour index, positive cell, negative cell, neighbouring cell)
+        kwargs: (Polyhedron object, Polyhedron object, Polyhedron object)
+            (positive cell, negative cell, neighbouring cell)
+
+        Returns
+        -------
+        as_bool: (bool, bool)
+            Whether the neighbour is adjacent to the positive and the negative cell, respectively
         """
-        n, cell_positive, cell_negative, cell_neighbour = kwargs['n'], kwargs['positive'], kwargs['negative'], kwargs[
-            'neighbour']
+        cell_positive, cell_negative, cell_neighbour = kwargs['positive'], kwargs['negative'], kwargs['neighbour']
 
         interface_positive = cell_positive.intersection(cell_neighbour)
 
         if interface_positive.dim() == 2:
             # this neighbour can connect with either or both children
-            self.graph.add_edge(self.index_node + 1, n)
             interface_negative = cell_negative.intersection(cell_neighbour)
-            if interface_negative.dim() == 2:
-                self.graph.add_edge(self.index_node + 2, n)
-        else:
-            # this neighbour must otherwise connect with the other child
-            self.graph.add_edge(self.index_node + 2, n)
+            return True, interface_negative.dim() == 2
+
+        # this neighbour must otherwise connect with the other child
+        return False, True
 
     def construct(self, exhaustive=False, num_workers=0):
         """
@@ -688,16 +694,20 @@ class CellComplex:
                         #   Avoid 3d-3d intersection if possible. Unsliced neighbours connect with only one child;
                         #   sliced neighbors connect with both children.
 
-                        kwargs = []
-                        for n, cell in zip(neighbours, cells_neighbours):
-                            kwargs.append(
-                                {'n': n, 'positive': cell_positive, 'negative': cell_negative, 'neighbour': cell})
+                        kwargs = [{'positive': cell_positive, 'negative': cell_negative, 'neighbour': cell}
+                                  for cell in cells_neighbours]
 
                         if pool is None:
-                            for k in kwargs:
-                                self._intersect_neighbour(k)
+                            adjacency = [self._intersect_neighbour(k) for k in kwargs]
                         else:
-                            pool.map(self._intersect_neighbour, kwargs)
+                            adjacency = pool.map(self._intersect_neighbour, kwargs)
+
+                        # update the graph in the main process
+                        for n, (adjacent_positive, adjacent_negative) in zip(neighbours, adjacency):
+                            if adjacent_positive:
+                                self.graph.add_edge(self.index_node + 1, n)
+                            if adjacent_negative:
+                                self.graph.add_edge(self.index_node + 2, n)
 
                     # update cell id
                     self.index_node += 2
