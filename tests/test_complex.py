@@ -100,6 +100,33 @@ def test_construct_adjacency(num_workers):
     assert {frozenset(edge) for edge in cc.graph.edges} == expected
 
 
+@pytest.mark.parametrize('exhaustive', [False, True])
+@pytest.mark.parametrize('num_constructs', [1, 2])
+def test_construct_adjacency_exact(exhaustive, num_constructs):
+    """Test the adjacency graph against 3D intersections of all pairs of cells."""
+    # the oblique planes run through existing vertices and edges, or cut off small corners
+    planes = np.array([[1, 0, 0, -50], [0, 1, 0, -50], [1, -1, 0, 0], [0, 1, 1, -100], [1, 1, 1, -150],
+                       [0.3, -0.7, 0.2, 13.7], [0, 0, 1, -50], [1, 1, 1, -20]])
+    aabbs = np.array([[[0, 0, 0], [100, 100, 100]]] * len(planes))
+    aabbs[1] = [[0, 50, 0], [40, 50, 100]]  # leaves neighbours that are not split
+    initial_bound = np.array([[0, 0, 0], [100, 100, 100]])
+
+    cc = CellComplex(planes, aabbs, initial_bound=initial_bound, build_graph=True, quiet=True)
+    for indices in np.array_split(np.arange(len(planes)), num_constructs):
+        cc.planes, cc.aabbs = planes[indices], aabbs[indices]
+        cc.construct(exhaustive=exhaustive)
+
+    nodes = list(cc.graph.nodes)
+    expected = {
+        frozenset((nodes[i], nodes[j]))
+        for i in range(len(nodes)) for j in range(i + 1, len(nodes))
+        if cc.cells[i].intersection(cc.cells[j]).dim() == 2
+    }
+
+    assert len(nodes) == cc.num_cells > 20
+    assert {frozenset(edge) for edge in cc.graph.edges} == expected
+
+
 def test_refine_planes(simple_complex):
     """Test plane refinement functionality."""
     cc = simple_complex

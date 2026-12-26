@@ -39,7 +39,6 @@ from copy import copy
 from random import random, choices, uniform, randint
 import pickle
 import time
-import multiprocessing
 
 import numpy as np
 from tqdm import trange
@@ -580,35 +579,114 @@ class CellComplex:
         return list(self.graph.nodes).index(query)
 
     @staticmethod
-    def _intersect_neighbour(kwargs):
+    def _side(inequality, vertex):
         """
-        Intersection test between partitioned cells and neighbouring cell.
-        Implemented for multi-processing across all neighbours.
-
-        The result is returned rather than written to the graph, because a worker process
-        only holds a copy of the graph and its changes would be lost.
+        Exact side of a vertex with respect to a plane.
 
         Parameters
         ----------
-        kwargs: (Polyhedron object, Polyhedron object, Polyhedron object)
-            (positive cell, negative cell, neighbouring cell)
+        inequality: (4,) rational
+            Inequality of the positive half-plane, see _inequalities()
+        vertex: (3,) rational
+            Vertex coordinates
 
         Returns
         -------
-        as_bool: (bool, bool)
-            Whether the neighbour is adjacent to the positive and the negative cell, respectively
+        as_rational: rational
+            Positive or negative if the vertex is strictly on that side, 0 if it is on the plane
         """
-        cell_positive, cell_negative, cell_neighbour = kwargs['positive'], kwargs['negative'], kwargs['neighbour']
+        d, a, b, c = inequality
+        return a * vertex[0] + b * vertex[1] + c * vertex[2] + d
 
-        interface_positive = cell_positive.intersection(cell_neighbour)
+    @staticmethod
+    def _sort_facet(vertices, normal):
+        """
+        Sort the vertices of a convex facet along its boundary.
 
-        if interface_positive.dim() == 2:
-            # this neighbour can connect with either or both children
-            interface_negative = cell_negative.intersection(cell_neighbour)
-            return True, interface_negative.dim() == 2
+        Parameters
+        ----------
+        vertices: list of (3,) rational
+            Extreme points of the facet, in any order
+        normal: (3,) rational
+            Normal of the plane supporting the facet
 
-        # this neighbour must otherwise connect with the other child
-        return False, True
+        Returns
+        -------
+        as_list: list of (3,) rational
+            Vertices in cyclic order
+        """
+        # drop an axis along which the projection is not degenerate
+        drop = max(range(3), key=lambda axis: abs(normal[axis]))
+        u, v = [axis for axis in range(3) if axis != drop]
+
+        vertices = sorted(vertices, key=lambda x: (x[u], x[v]))
+        first, last = vertices[0], vertices[-1]
+
+        # the chord from first to last separates the two chains of the boundary
+        lower, upper = [], []
+        for x in vertices[1:-1]:
+            cross = (last[u] - first[u]) * (x[v] - first[v]) - (last[v] - first[v]) * (x[u] - first[u])
+            (lower if cross < 0 else upper).append(x)
+        return [first] + lower + [last] + upper[::-1]
+
+    def _split_facet(self, facet, inequality):
+        """
+        Split a convex facet by a plane that does not contain it.
+
+        Parameters
+        ----------
+        facet: list of (3,) rational
+            Facet vertices in cyclic order
+        inequality: (4,) rational
+            Inequality of the positive half-plane, see _inequalities()
+
+        Returns
+        -------
+        positive: None or list of (3,) rational
+            Part of the facet on the positive side, None if it has no area
+        negative: None or list of (3,) rational
+            Part of the facet on the negative side, None if it has no area
+        """
+        sides = [self._side(inequality, x) for x in facet]
+        if min(sides) >= 0:
+            return facet, None
+        if max(sides) <= 0:
+            return None, facet
+
+        positive, negative = [], []
+        for i, (x, side) in enumerate(zip(facet, sides)):
+            if side >= 0:
+                positive.append(x)
+            if side <= 0:
+                negative.append(x)
+
+            # the edge to the next vertex crosses the plane
+            x_next, side_next = facet[(i + 1) % len(facet)], sides[(i + 1) % len(facet)]
+            if side * side_next < 0:
+                t = side / (side - side_next)
+                crossing = tuple(p + t * (q - p) for p, q in zip(x, x_next))
+                positive.append(crossing)
+                negative.append(crossing)
+        return positive, negative
+
+    def _interface(self, m, n):
+        """
+        Compute the facet shared by two adjacent cells with a 3D intersection.
+
+        Parameters
+        ----------
+        m: int
+            Index of a cell in the node list
+        n: int
+            Index of an adjacent cell in the node list
+
+        Returns
+        -------
+        as_list: list of (3,) rational
+            Facet vertices in cyclic order
+        """
+        interface = self.cells[self._index_node_to_cell(m)].intersection(self.cells[self._index_node_to_cell(n)])
+        return self._sort_facet([tuple(x) for x in interface.vertices_list()], interface.equations()[0].A())
 
     def construct(self, exhaustive=False, num_workers=0):
         """
@@ -629,14 +707,17 @@ class CellComplex:
             Do exhaustive partitioning if set True
         
         num_workers: int
-            Number of workers for multi-processing, disabled if set 0
+            Deprecated and without effect. The adjacency no longer needs 3D intersections,
+            so there is nothing left worth distributing
         """
         logger.info('constructing cell complex')
         tik = time.time()
 
-        pool = None
         if num_workers > 0:
-            pool = multiprocessing.Pool(processes=num_workers)
+            logger.warning('num_workers is deprecated and has no effect')
+
+        # facet shared by each pair of adjacent cells, with frozenset({uid, uid}) as key
+        facets = {}
 
         pbar = range(len(self.aabbs)) if self.quiet else trange(len(self.aabbs))
         for i in pbar:  # kinetic for each primitive
@@ -652,11 +733,15 @@ class CellComplex:
             # half-spaces defined by inequalities
             # no change_ring() here (instead, QQ() in _inequalities) speeds up 10x
             # init before the loop could possibly speed up a bit
-            hspace_positive, hspace_negative = [Polyhedron(ieqs=[inequality]) for inequality in
-                                                self._inequalities(self.planes[i])]
+            inequalities = self._inequalities(self.planes[i])
+            hspace_positive, hspace_negative = [Polyhedron(ieqs=[inequality]) for inequality in inequalities]
 
             # partition the intersected cells and their bounds while doing mesh slice plane
             indices_parents = []
+
+            if self.graph is not None:
+                nodes = list(self.graph.nodes)  # nodes appended below do not affect the existing indices
+                nodes_parents = set()
 
             for index_cell in indices_cells:
                 cell_positive = hspace_positive.intersection(self.cells[index_cell])
@@ -676,38 +761,34 @@ class CellComplex:
                 # incrementally build the adjacency graph
                 if self.graph is not None:
                     # append the two nodes (UID) being partitioned
-                    self.graph.add_node(self.index_node + 1)
-                    self.graph.add_node(self.index_node + 2)
+                    parent, positive, negative = nodes[index_cell], self.index_node + 1, self.index_node + 2
+                    self.graph.add_node(positive)
+                    self.graph.add_node(negative)
 
                     # append the edge in between
-                    self.graph.add_edge(self.index_node + 1, self.index_node + 2)
+                    self.graph.add_edge(positive, negative)
+                    facets[frozenset((positive, negative))] = self._sort_facet(
+                        [tuple(x) for x in cell_positive.vertices_list() if self._side(inequalities[0], x) == 0],
+                        inequalities[0][1:])
 
-                    # get neighbours of the current cell from the graph
-                    neighbours = self.graph[list(self.graph.nodes)[index_cell]]  # index in the node list
+                    # the facet shared by the parent and a neighbour is passed on to the children. it cannot lie on
+                    # the plane, which cuts through the interior of the parent, so splitting this facet alone
+                    # decides exactly which of the children are adjacent to the neighbour
+                    for n in self.graph[parent]:
+                        if n in nodes_parents:
+                            continue  # already replaced by its own children
 
-                    if neighbours:
-                        # get the neighbouring cells to the parent
-                        cells_neighbours = [self.cells[self._index_node_to_cell(n)] for n in neighbours]
+                        facet = facets.pop(frozenset((parent, n)), None)
+                        if facet is None:
+                            # adjacency from an earlier construct()
+                            facet = self._interface(parent, n)
 
-                        # adjacency test between both created cells and their neighbours
-                        # todo:
-                        #   Avoid 3d-3d intersection if possible. Unsliced neighbours connect with only one child;
-                        #   sliced neighbors connect with both children.
+                        for child, part in zip((positive, negative), self._split_facet(facet, inequalities[0])):
+                            if part is not None:
+                                self.graph.add_edge(child, n)
+                                facets[frozenset((child, n))] = part
 
-                        kwargs = [{'positive': cell_positive, 'negative': cell_negative, 'neighbour': cell}
-                                  for cell in cells_neighbours]
-
-                        if pool is None:
-                            adjacency = [self._intersect_neighbour(k) for k in kwargs]
-                        else:
-                            adjacency = pool.map(self._intersect_neighbour, kwargs)
-
-                        # update the graph in the main process
-                        for n, (adjacent_positive, adjacent_negative) in zip(neighbours, adjacency):
-                            if adjacent_positive:
-                                self.graph.add_edge(self.index_node + 1, n)
-                            if adjacent_negative:
-                                self.graph.add_edge(self.index_node + 2, n)
+                    nodes_parents.add(parent)
 
                     # update cell id
                     self.index_node += 2
@@ -728,7 +809,7 @@ class CellComplex:
 
                 # remove the parent node (and subsequently its incident edges) in the graph
                 if self.graph is not None:
-                    self.graph.remove_node(list(self.graph.nodes)[index_parent])
+                    self.graph.remove_node(nodes[index_parent])
 
         self.constructed = True
         logger.info('cell complex constructed: {:.2f} s'.format(time.time() - tik))
