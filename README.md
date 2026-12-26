@@ -44,7 +44,7 @@ Install the dependencies:
 ```bash
 # You may replace `conda` with `mamba` for faster package parsing
 # conda install mamba -c conda-forge
-conda install -c conda-forge networkx numpy tqdm scikit-learn matplotlib colorlog scipy trimesh rtree pyglet sage=10.2 
+conda install -c conda-forge networkx numpy tqdm scikit-learn matplotlib colorlog scipy trimesh rtree "pyglet<2" sage=10.2 
 ```
 
 Preferably, the latest *abspy* release can be found and installed via [PyPI](https://pypi.org/project/abspy/):
@@ -116,7 +116,7 @@ adjacency_graph.save_surface_obj('tutorials/output/surface.obj', engine='mesh')
 The example loads a mesh to `VertexGroupReference`, partitions ambient space into a cell complex, identifies cells inside reference mesh, and visualizes the cells.
 
 ```python
-from abspy import VertexGroupReference
+from abspy import VertexGroupReference, CellComplex
 vertex_group_reference = VertexGroupReference(filepath='tutorials/data/test_mesh.ply')
 
 # initialise cell complex
