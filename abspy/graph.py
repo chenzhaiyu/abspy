@@ -82,8 +82,8 @@ class AdjacencyGraph:
         filepath = Path(filepath)
         if filepath.suffix == '.adjlist':
             logger.info('loading graph from {}'.format(filepath))
-            self.graph = nx.read_adjlist(filepath)
-            self.uid = self._sort_uid()  # loaded graph.nodes are unordered string
+            self.graph = nx.read_adjlist(filepath, nodetype=int)
+            self.uid = self._sort_uid()  # loaded graph.nodes are unordered
         else:
             raise NotImplementedError('file format not supported: {}'.format(filepath.suffix))
 

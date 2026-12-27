@@ -12,6 +12,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Upgrade to Sage 10.8 and Python 3.12 in the conda environment.
 - Remove the `libcxx<23` pin from `environment.yml`, only needed by Sage 10.2.
 
+### Fixed
+- Graph cut on a graph loaded with `AdjacencyGraph.load_graph()`, whose node ids were read as strings.
+
 ## [0.3.1] - 2026-12-26
 ### Added
 - Software citation (JOSS) in README.

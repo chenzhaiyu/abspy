@@ -284,6 +284,28 @@ def test_load_graph(tmpdir):
         graph.load_graph(invalid_path)
 
 
+def test_cut_loaded_graph(complex_with_graph, tmpdir):
+    """Test that a graph loaded from a file is cut the same as the original one."""
+    cc, cells = complex_with_graph
+    graph_path = Path(tmpdir) / "test.adjlist"
+    nx.write_adjlist(cc.graph, graph_path)
+
+    graph = AdjacencyGraph(cc.graph)
+    loaded = AdjacencyGraph()
+    loaded.load_graph(graph_path)
+
+    # The first cell is inside and the others are outside
+    weights = [0.9] + [0.1] * (len(cells) - 1)
+    results = []
+    for g in (graph, loaded):
+        g.assign_weights_to_n_links(cells, attribute='area_overlap', factor=0.1)
+        g.assign_weights_to_st_links(g.to_dict(weights))
+        results.append(g.cut())
+
+    assert results[1][0] == pytest.approx(results[0][0])
+    assert results[1][1] == results[0][1] == {graph.uid[0]}
+
+
 def test_surface_extraction_errors():
     """Test error handling in surface extraction."""
     graph = AdjacencyGraph(nx.Graph())
