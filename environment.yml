@@ -2,15 +2,14 @@ name: abspy
 channels:
   - conda-forge
 dependencies:
-  - python=3.11
+  - python=3.12
   - colorlog
-  - libcxx<23  # 23.1.6+ dropped symbols needed by ntl (sage 10.2) on macOS
   - matplotlib
   - networkx
   - numpy
   - pyglet<2
   - rtree
-  - sage=10.2
+  - sage=10.8
   - scikit-learn
   - scipy
   - tqdm

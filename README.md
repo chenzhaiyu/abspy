@@ -36,7 +36,7 @@ conda env create -f environment.yml && conda activate abspy
 Still easy! Create a conda environment and enter it: 
 
 ```bash
-conda create --name abspy python=3.11 && conda activate abspy
+conda create --name abspy python=3.12 && conda activate abspy
 ```
 
 Install the dependencies:
@@ -44,7 +44,7 @@ Install the dependencies:
 ```bash
 # You may replace `conda` with `mamba` for faster package parsing
 # conda install mamba -c conda-forge
-conda install -c conda-forge networkx numpy tqdm scikit-learn matplotlib colorlog scipy trimesh rtree "pyglet<2" sage=10.2 
+conda install -c conda-forge networkx numpy tqdm scikit-learn matplotlib colorlog scipy trimesh rtree "pyglet<2" sage=10.8
 ```
 
 Preferably, the latest *abspy* release can be found and installed via [PyPI](https://pypi.org/project/abspy/):
