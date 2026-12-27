@@ -414,3 +414,15 @@ def test_normalize():
     # Should have clipped the denominator to epsilon
     assert not np.any(np.isnan(tiny_normalized))
     assert not np.any(np.isinf(tiny_normalized))
+
+
+def test_refine_planes_with_few_points():
+    """Test that coplanar groups with too few points to fit a plane are kept as they are."""
+    planes = np.array([[0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 1.0, 0.0]])
+    aabbs = np.array([[[0.0, 0.0, -0.5], [1.0, 1.0, 0.5]]] * 2)
+    obbs = np.array([[[0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 1.0, 0.0], [1.0, 0.0, 0.0]]] * 2)
+    points = np.empty(2, dtype=object)
+    points[:] = [np.array([[0.2, 0.2, 0.0]]), np.array([[0.8, 0.8, 0.0]])]
+    cell_complex = CellComplex(planes, aabbs, obbs, points, quiet=True)
+    cell_complex.refine_planes()
+    np.testing.assert_array_equal(cell_complex.planes, planes)

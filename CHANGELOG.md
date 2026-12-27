@@ -11,9 +11,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Upgrade to Sage 10.8 and Python 3.12 in the conda environment.
 - Remove the `libcxx<23` pin from `environment.yml`, only needed by Sage 10.2.
+- `VertexGroupReference` inherits from `VertexGroup`. Normals of ungrouped points are saved as zeros instead of random values.
 
 ### Fixed
 - Graph cut on a graph loaded with `AdjacencyGraph.load_graph()`, whose node ids were read as strings.
+- Planes appended by `VertexGroup.append_planes()` without points, which were lost or unreadable once saved.
+- Loading vertex groups with fewer than 3 points, and refining them with `CellComplex.refine_planes()`.
+- Planes not following the points in `VertexGroup.normalise_*()` with `refit=False`.
+- Planes from `VertexGroup.append_planes()` lost in `VertexGroup.normalise_*()`.
+- Missing `aabbs` and `obbs` of the planes from `VertexGroup.append_planes()`, which broke `CellComplex`.
+- Points lost and normals outdated when calling `VertexGroupReference.inject_points()` repeatedly.
 
 ## [0.3.1] - 2026-12-26
 ### Added

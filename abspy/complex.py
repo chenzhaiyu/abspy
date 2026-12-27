@@ -183,7 +183,9 @@ class CellComplex:
                            planes[pair[1]][:3]))
 
                 # assume normalised data so that epsilon can be an arbitrary number in (0, 1]
-                if distance < epsilon and pair[1] not in to_merge and pair[2] not in to_merge:
+                # at least 3 points are needed to fit the merged plane
+                if distance < epsilon and pair[1] not in to_merge and pair[2] not in to_merge \
+                        and len(points[pair[1]]) + len(points[pair[2]]) >= 3:
                     # merge the two planes
                     points_merged = np.concatenate([points[pair[1]], points[pair[2]]])
                     planes_merged, obbs_merged = VertexGroup.fit_plane(points_merged)

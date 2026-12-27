@@ -34,6 +34,7 @@ attached to the README document.
 from random import random
 from pathlib import Path
 from functools import reduce
+from itertools import product
 import struct
 
 import numpy as np
@@ -55,6 +56,13 @@ class VertexGroup:
     """
     Class for manipulating planar primitives.
     """
+
+    # normalisation applied to the points since loading, as in scale * points + offset
+    _scale = 1.0
+    _offset = np.zeros(3)
+
+    # number of planes from append_planes(), which are not in the file
+    _num_appended = 0
 
     def __init__(self, filepath, process=True, quiet=False, refit=True, global_group=False):
         """
@@ -172,6 +180,7 @@ class VertexGroup:
         """
         logger.info('processing {}'.format(self.filepath))
         self.points = self.get_points()
+        self._scale, self._offset, self._num_appended = 1.0, np.zeros(3), 0
         self.planes, self.aabbs, self.obbs, self.points_grouped, self.points_ungrouped = self.get_primitives()
         self.processed = True
 
@@ -241,30 +250,24 @@ class VertexGroup:
         groups = []
         grouped_indices = set()  # indices of points being grouped
         for i, p in enumerate(primitives):
-            point_indices = np.fromstring(p, sep=' ', dtype=np.int64)
+            # strip as numpy parses a bare newline as one index
+            point_indices = np.fromstring(p.strip(), sep=' ', dtype=np.int64)
             grouped_indices.update(point_indices)
             points = self.points[point_indices]
 
-            if len(point_indices) == 0:
-                # empty group -> global bounds and no refit
-                if self.refit:
-                    logger.warning('refit skipped for empty group')
-                param = self._parse_group_parameters(parameters[i])
-                aabb = self._points_bound(self.points)
-                obb = aabb
-
-            else:
-                # valid group -> local bounds and optional refit
-                if self.refit:
-                    param, obb = self.fit_plane(points, mode='PCA')
-                else:
-                    param = self._parse_group_parameters(parameters[i])
-                    _, obb = self.fit_plane(points, mode='PCA')
+            if self.refit and len(points) >= 3:
+                param, obb = self.fit_plane(points, mode='PCA')
                 aabb = self._points_bound(points)
 
-            if param is None or len(param) != 4:
-                logger.warning(f'bad parameter skipped: {param}')
-                continue
+            else:
+                if self.refit:
+                    logger.warning('refit skipped for group with #points={}'.format(len(points)))
+                param = self._normalised_group_parameters(parameters[i])
+                # a plane neither supported by points nor specified (all zeros) is bad as well
+                if len(param) != 4 or (len(points) < 3 and not param[:3].any()):
+                    logger.warning(f'bad parameter skipped: {param}')
+                    continue
+                aabb, obb = self._plane_bounds(param, points)
 
             params.append(param)
             aabbs.append(aabb)
@@ -292,6 +295,36 @@ class VertexGroup:
         """
         return np.array([np.amin(points, axis=0), np.amax(points, axis=0)])
 
+    def _plane_bounds(self, param, points):
+        """
+        Get bounds (AABB and OBB) of a plane with given parameters from its supporting points.
+        Bounds of all points are used instead if there are too few supporting points to span a plane.
+
+        Parameters
+        ----------
+        param: (4,) float
+            Plane parameters
+        points: (n, 3) float
+            Points that support the plane
+
+        Returns
+        ----------
+        aabb: (2, 3) float
+            Axis-aligned bounding box
+        obb: (4, 3) float
+            Oriented bounding box
+        """
+        if len(points) >= 3:
+            aabb = self._points_bound(points)
+        else:
+            aabb = self._points_bound(self.points)
+            # project the corners onto the plane
+            points = np.array(list(product(*aabb.T)))
+            normal = param[:3]
+            points = points - np.outer((points @ normal + param[3]) / (normal @ normal), normal)
+        _, obb = self.fit_plane(points, mode='PCA')
+        return aabb, obb
+
     @staticmethod
     def _parse_group_parameters(line):
         """
@@ -302,6 +335,31 @@ class VertexGroup:
         else:
             content = line
         return np.fromstring(content.strip(), sep=' ')
+
+    def _normalised_group_parameters(self, line):
+        """
+        Parse group_parameters line and apply to the plane the normalisation applied to the points.
+        """
+        param = self._parse_group_parameters(line)
+        if len(param) == 4:
+            param[3] = param[3] * self._scale - param[:3] @ self._offset
+        return param
+
+    def _normalise_primitives(self, scale, offset):
+        """
+        Update planes, bounds and groups for points that have been normalised, as in scale * points + offset.
+        """
+        self._scale, self._offset = self._scale * scale, self._offset * scale + offset
+
+        num_appended, self._num_appended = self._num_appended, 0
+        if num_appended:
+            planes = self.planes[-num_appended:].copy()
+            planes[:, 3] = planes[:, 3] * scale - planes[:, :3] @ offset
+            groups = [group * scale + offset for group in self.points_grouped[-num_appended:]]
+
+        self.planes, self.aabbs, self.obbs, self.points_grouped, self.points_ungrouped = self.get_primitives()
+        if num_appended:
+            self.append_planes(planes, groups)
 
     def normalise_from_centroid_and_scale(self, centroid, scale, num=None):
         """
@@ -329,7 +387,7 @@ class VertexGroup:
         self.points = (self.points - centroid) / scale
 
         # update planes and bounds as point coordinates has changed
-        self.planes, self.aabbs, self.obbs, self.points_grouped, self.points_ungrouped = self.get_primitives()
+        self._normalise_primitives(1 / scale, -np.asarray(centroid) / scale)
 
         # safely sample points after planes are extracted
         if num:
@@ -366,7 +424,7 @@ class VertexGroup:
         self.points = (self.points - offset) / (bounds.max() * scale) + centroid
 
         # update planes and bounds as point coordinates has changed
-        self.planes, self.aabbs, self.obbs, self.points_grouped, self.points_ungrouped = self.get_primitives()
+        self._normalise_primitives(1 / (bounds.max() * scale), centroid - offset / (bounds.max() * scale))
 
         # safely sample points after planes are extracted
         if num:
@@ -451,14 +509,31 @@ class VertexGroup:
         if additional_points is None:
             # this may still find use cases where plane parameters are provided as-is
             logger.warning('no supporting points provided. only appending plane parameters')
-        else:
-            assert len(additional_planes) == len(additional_points)
-            # direct appending would not work
-            combined = np.zeros(len(self.points_grouped) + len(additional_points), dtype=object)
-            combined[:len(self.points_grouped)] = self.points_grouped
-            combined[len(self.points_grouped):] = [np.array(g) for g in additional_points]
-            self.points_grouped = combined
+            additional_points = [np.empty((0, 3))] * len(additional_planes)  # keep groups aligned with planes
+        assert len(additional_planes) == len(additional_points)
+        additional_planes = np.asarray(additional_planes, dtype=float)
+        bounds = [self._plane_bounds(p, g) for p, g in zip(additional_planes, additional_points)]
+        self.aabbs = np.append(self.aabbs, [aabb for aabb, _ in bounds], axis=0)
+        self.obbs = np.append(self.obbs, [obb for _, obb in bounds], axis=0)
+
+        # direct appending would not work
+        combined = np.empty(len(self.points_grouped) + len(additional_points), dtype=object)
+        combined[:] = [*self.points_grouped, *(np.array(g) for g in additional_points)]
+        self.points_grouped = combined
         self.planes = np.append(self.planes, additional_planes, axis=0)
+        self._num_appended += len(additional_planes)
+
+    def _point_normals(self):
+        """
+        Get normals of the grouped points followed by the ungrouped ones, as ordered in vg / bvg files.
+
+        Returns
+        ----------
+        normals: list of (3,) float
+            Plane normals for grouped points, zeros for ungrouped points
+        """
+        normals = [plane[:3] for plane, group in zip(self.planes, self.points_grouped) for _ in group]
+        return normals + [(0, 0, 0)] * len(self.points_ungrouped)
 
     def save_vg(self, filepath):
         """
@@ -494,11 +569,8 @@ class VertexGroup:
 
         # normals
         out += '\nnum_normals: {}\n'.format(len(points_grouped) + len(points_ungrouped))
-        for i, group in enumerate(self.points_grouped):
-            for _ in group:
-                out += '{} {} {} '.format(*self.planes[i][:3])
-        for i in range(len(points_ungrouped)):
-            out += '{} {} {} '.format(0, 0, 0)
+        for normal in self._point_normals():
+            out += '{} {} {} '.format(*normal)
 
         # groups
         num_groups = len(self.points_grouped)
@@ -515,17 +587,6 @@ class VertexGroup:
                 out += '{} '.format(j)
             j_base += len(self.points_grouped[i])
             out += '\nnum_children: {}\n'.format(0)
-
-        # additional groups without supporting points
-        num_planes = len(self.planes)  # num_planes >= num_groups
-        for i in range(num_groups, num_planes):
-            out += 'group_type: {}\n'.format(0)
-            out += 'num_group_parameters: {}\n'.format(4)
-            out += 'group_parameters: {} {} {} {}\n'.format(*self.planes[i])
-            out += 'group_label: group_{}\n'.format(i)
-            out += 'group_color: {} {} {}\n'.format(random(), random(), random())
-            out += 'group_num_point: {}\n'.format(0)
-            out += 'num_children: {}\n'.format(0)
 
         with open(filepath, 'w') as fout:
             fout.writelines(out)
@@ -563,11 +624,8 @@ class VertexGroup:
 
         # normals
         out.append(struct.pack('i', len(points_grouped) + len(points_ungrouped)))
-        for i, group in enumerate(self.points_grouped):
-            for _ in group:
-                out.append(struct.pack('fff', *self.planes[i][:3]))
-        for i in range(len(points_ungrouped)):
-            out.append(struct.pack('fff', 0, 0, 0))
+        for normal in self._point_normals():
+            out.append(struct.pack('fff', *normal))
 
         # groups
         num_groups = len(self.points_grouped)
@@ -586,18 +644,6 @@ class VertexGroup:
                 out.append(struct.pack('i', j))
 
             j_base += len(self.points_grouped[i])
-            out.append(struct.pack('i', 0))
-
-        # additional groups without supporting points
-        num_planes = len(self.planes)  # num_planes >= num_groups
-        for i in range(num_groups, num_planes):
-            out.append(struct.pack('i', 0))
-            out.append(struct.pack('i', 4))
-            out.append(struct.pack('ffff', *self.planes[i]))
-            out.append(struct.pack('i', 6 + len(str(i))))
-            out.append(struct.pack(f'{(6 + len(str(i)))}s', bytes('group_{}'.format(i), encoding='ascii')))
-            out.append(struct.pack('fff', random(), random(), random()))
-            out.append(struct.pack('i', 0))
             out.append(struct.pack('i', 0))
 
         with open(filepath, 'wb') as fout:
@@ -657,9 +703,14 @@ class VertexGroup:
         o3d.io.write_point_cloud(str(filepath), pcd)
 
 
-class VertexGroupReference:
+class VertexGroupReference(VertexGroup):
     """
     Class of reference vertex group sampled from meshes.
+
+    Planes, bounds and points are handled and saved as in VertexGroup. Methods that parse a vertex group file
+    (`load_file`, `get_points`, `get_primitives`) or rely on it (`normalise_from_centroid_and_scale`,
+    `normalise_to_centroid_and_scale`) do not apply to meshes.
+    `bottom_indices` and `wall_indices` expect no appended planes, which have no faces in the mesh.
     """
 
     def __init__(self, filepath, num_samples=10000, process=True, quiet=False):
@@ -690,29 +741,13 @@ class VertexGroupReference:
         self.aabbs = None
         self.obbs = None
         self.points_grouped = None
+        self.points_ungrouped = None
 
         self.mesh = trimesh.load_mesh(self.filepath)
         self.normals = None
 
         if process:
             self.process()
-
-    @staticmethod
-    def _points_bound(points):
-        """
-        Get bounds (AABB) of the points.
-
-        Parameters
-        ----------
-        points: (n, 3) float
-            Points
-
-        Returns
-        ----------
-        as_float: (2, 3) float
-            Bounds (AABB) of the points
-        """
-        return np.array([np.amin(points, axis=0), np.amax(points, axis=0)])
 
     def process(self):
         """
@@ -745,7 +780,7 @@ class VertexGroupReference:
             points = np.concatenate(points)
 
             # calculate parameters
-            plane, obb = VertexGroup.fit_plane(vertices)
+            plane, obb = self.fit_plane(vertices)
 
             planes.append(plane)
             aabbs.append(self._points_bound(vertices))
@@ -772,7 +807,7 @@ class VertexGroupReference:
             points = np.concatenate(points)
 
             # calculate parameters
-            plane, obb = VertexGroup.fit_plane(vertices)
+            plane, obb = self.fit_plane(vertices)
             planes.append(plane)
             aabbs.append(self._points_bound(vertices))
             obbs.append(obb)
@@ -783,6 +818,7 @@ class VertexGroupReference:
         self.aabbs = np.array(aabbs)
         self.obbs = np.array(obbs)
         self.points_grouped = np.array(groups, dtype=object)
+        self.points_ungrouped = np.empty((0, 3))  # all samples belong to a group
         self.processed = True
 
     @property
@@ -906,8 +942,8 @@ class VertexGroupReference:
         """
         assert self.points is not None
 
-        # build KD-tree
-        kdtree = KDTree(self.points)
+        # build KD-tree from grouped points only, such that every neighbor belongs to a group
+        kdtree = KDTree(np.concatenate(self.points_grouped))
 
         # query the KD-tree to find nearest neighbors and minimal distances
         min_distances, min_reference_indices = kdtree.query(points, k=1)
@@ -934,8 +970,13 @@ class VertexGroupReference:
                 pseudo_groups.append(i)
 
         # update points and optionally their normals
-        self.points = np.concatenate(self.points_grouped)
-        self.points = np.concatenate([self.points, points[min_reference_groups == -1]])
+        points_grouped = np.concatenate(self.points_grouped)
+        points_ungrouped = points[min_reference_groups == -1]
+        if not overwrite:
+            points_ungrouped = np.concatenate([self.points_ungrouped, points_ungrouped])
+        self.points = np.concatenate([points_grouped, points_ungrouped])
+        self.points_ungrouped = self.points[len(points_grouped):]
+        self.normals = None  # normals estimated for the previous points are outdated
         if compute_normal:
             pcd = o3d.geometry.PointCloud()
             pcd.points = o3d.utility.Vector3dVector(self.points)
@@ -944,132 +985,17 @@ class VertexGroupReference:
             pcd.orient_normals_consistent_tangent_plane(k=15)
             self.normals = np.asarray(pcd.normals)
 
-    def save_vg(self, filepath):
+    def append_planes(self, additional_planes, additional_points=None):
         """
-        Save primitives into a vg file.
-
-        Parameters
-        ----------
-        filepath: str or Path
-            Filepath to save vg file
+        Append planes as in VertexGroup. Appending supporting points discards the normals estimated by
+        inject_points(), such that plane normals are saved instead.
         """
-        if isinstance(filepath, str):
-            assert filepath.endswith('.vg')
-        elif isinstance(filepath, Path):
-            assert filepath.suffix == '.vg'
-        assert self.planes is not None and self.points_grouped is not None
+        super().append_planes(additional_planes, additional_points)
+        if additional_points is not None:
+            self.normals = None
 
-        # points
-        out = ''
-        out += 'num_points: {}\n'.format(len(self.points))
-        for i in self.points.flatten():
-            # https://stackoverflow.com/questions/54367816/numpy-np-fromstring-not-working-as-hoped
-            out += '{} '.format(i)
-
-        # colors (no color needed)
-        out += '\nnum_colors: {}'.format(0)
-
-        # normals
-        out += '\nnum_normals: {}\n'.format(len(self.points))
-        if self.normals is None:
-            for i, group in enumerate(self.points_grouped):
-                for _ in group:
-                    out += '{} {} {} '.format(*self.planes[i][:3])
-            num_remainder_points = len(self.points) - sum(len(g) for g in self.points_grouped)
-            for _ in range(num_remainder_points):
-                out += '{} {} {} '.format(random(), random(), random())
-        else:
-            for n in self.normals:
-                out += '{} {} {} '.format(*n)
-
-        # groups
-        out += '\nnum_groups: {}\n'.format(len(self.points_grouped))
-        j_base = 0
-        for i, group in enumerate(self.points_grouped):
-            out += 'group_type: {}\n'.format(0)
-            out += 'num_group_parameters: {}\n'.format(4)
-            out += 'group_parameters: {} {} {} {}\n'.format(*self.planes[i])
-            out += 'group_label: group_{}\n'.format(i)
-            out += 'group_color: {} {} {}\n'.format(random(), random(), random())
-            out += 'group_num_point: {}\n'.format(len(self.points_grouped[i]))
-            for j in range(j_base, j_base + len(self.points_grouped[i])):
-                out += '{} '.format(j)
-            j_base += len(self.points_grouped[i])
-            out += '\nnum_children: {}\n'.format(0)
-
-        with open(filepath, 'w') as fout:
-            fout.writelines(out)
-
-    def save_bvg(self, filepath):
+    def _point_normals(self):
         """
-        Save primitives into a bvg file.
-
-        Parameters
-        ----------
-        filepath: str or Path
-            Filepath to save bvg file
+        Get normals estimated by inject_points() if available, otherwise the same as in VertexGroup.
         """
-
-        if isinstance(filepath, str):
-            assert filepath.endswith('.bvg')
-        elif isinstance(filepath, Path):
-            assert filepath.suffix == '.bvg'
-        assert self.planes is not None and self.points_grouped is not None
-
-        # points
-        out = [struct.pack('i', len(self.points))]
-        for i in self.points.flatten():
-            # https://stackoverflow.com/questions/54367816/numpy-np-fromstring-not-working-as-hoped
-            out.append(struct.pack('f', i))
-
-        # colors (no color needed)
-        out.append(struct.pack('i', 0))
-
-        # normals
-        out.append(struct.pack('i', len(self.points)))
-        if self.normals is None:
-            for i, group in enumerate(self.points_grouped):
-                for _ in group:
-                    out.append(struct.pack('fff', *self.planes[i][:3]))
-            num_remainder_points = len(self.points) - sum(len(g) for g in self.points_grouped)
-            for _ in range(num_remainder_points):
-                out.append(struct.pack('fff', random(), random(), random()))
-        else:
-            for n in self.normals:
-                out.append(struct.pack('fff', *n))
-
-        # groups
-        out.append(struct.pack('i', len(self.points_grouped)))
-        j_base = 0
-        for i, group in enumerate(self.points_grouped):
-            out.append(struct.pack('i', 0))
-            out.append(struct.pack('i', 4))
-            out.append(struct.pack('ffff', *self.planes[i]))
-            out.append(struct.pack('i', 6 + len(str(i))))
-            out.append(struct.pack(f'{(6 + len(str(i)))}s', bytes('group_{}'.format(i), encoding='ascii')))
-            out.append(struct.pack('fff', random(), random(), random()))
-            out.append(struct.pack('i', len(self.points_grouped[i])))
-
-            for j in range(j_base, j_base + len(self.points_grouped[i])):
-                out.append(struct.pack('i', j))
-
-            j_base += len(self.points_grouped[i])
-            out.append(struct.pack('i', 0))
-
-        with open(filepath, 'wb') as fout:
-            fout.writelines(out)
-
-    def save_cloud(self, filepath):
-        """
-        Save point cloud into a common 3D format. Support formats: xyzn, xyzrgb, pts, ply, pcd.
-
-        Parameters
-        ----------
-        filepath: str or Path
-            Filepath to save point cloud file
-        """
-        pcd = o3d.geometry.PointCloud()
-        pcd.points = o3d.utility.Vector3dVector(self.points)
-        if self.normals is not None:
-            pcd.normals = o3d.utility.Vector3dVector(self.normals)
-        o3d.io.write_point_cloud(str(filepath), pcd)
+        return super()._point_normals() if self.normals is None else self.normals

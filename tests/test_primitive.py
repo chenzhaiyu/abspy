@@ -4,7 +4,7 @@ import os
 import tempfile
 from pathlib import Path
 import numpy as np
-from abspy import VertexGroup, VertexGroupReference
+from abspy import CellComplex, VertexGroup, VertexGroupReference
 
 
 def test_quiet_parameter():
@@ -143,6 +143,9 @@ def test_append_planes_with_points():
     # Create a VertexGroup manually with the minimum needed properties
     vg = VertexGroup.__new__(VertexGroup)
     vg.planes = np.array([[0, 0, 1, -1]])
+    vg.points = np.array([[0, 0, 1], [1, 1, 1], [2, 0, 0]])
+    vg.aabbs = np.zeros((1, 2, 3))
+    vg.obbs = np.zeros((1, 4, 3))
     vg.points_grouped = [np.array([[0, 0, 1], [1, 1, 1]])]
     
     # Create additional plane and points
@@ -554,6 +557,7 @@ class TestVertexGroupReference:
                 np.array([[2, 0, 0], [2, 1, 0], [2, 0, 1], [2, 1, 1]]),  # x=2 plane
                 np.array([[0, 3, 0], [1, 3, 0], [0, 3, 1], [1, 3, 1]])   # y=3 plane
             ], dtype=object)
+            vgr.points_ungrouped = np.empty((0, 3))
             vgr.normals = np.array([
                 [0, 0, 1], [0, 0, 1], [0, 0, 1], [0, 0, 1],
                 [1, 0, 0], [1, 0, 0], [1, 0, 0], [1, 0, 0],
@@ -781,3 +785,224 @@ class TestVertexGroupReference:
         np.testing.assert_allclose(aabb[0], [0, 0, 0])
         np.testing.assert_allclose(aabb[1], [1, 1, 0])
         np.testing.assert_allclose(plane_result, [0, 0, 1, -1])
+
+
+@pytest.fixture
+def injected_vgr(tmpdir):
+    """Box reference with injected points, some of which are far from the box and thus ungrouped."""
+    import trimesh
+    mesh_path = Path(tmpdir) / 'box.ply'
+    trimesh.creation.box().export(mesh_path)
+    vgr = VertexGroupReference(mesh_path, num_samples=500)
+    assert vgr.points_ungrouped.shape == (0, 3)
+
+    near = vgr.points[::7] + 0.001
+    far = np.array([[5.0, 5.0, 5.0], [6.0, 6.0, 6.0], [7.0, 7.0, 7.0]])
+    vgr.inject_points(np.concatenate([far[:1], near, far[1:]]), threshold=0.05)
+    np.testing.assert_array_equal(vgr.points_ungrouped, far)
+    return vgr
+
+
+def read_vg_normals(filepath):
+    """Read normals from a vg file."""
+    lines = Path(filepath).read_text().splitlines()
+    row = next(i for i, line in enumerate(lines) if line.startswith('num_normals'))
+    return np.array(lines[row + 1].split(), dtype=float).reshape(-1, 3)
+
+
+@pytest.mark.parametrize('suffix', ['vg', 'bvg'])
+def test_reference_round_trip(injected_vgr, tmpdir, suffix):
+    """Test that a saved reference is loaded back by VertexGroup with the same points, planes and groups."""
+    path = Path(tmpdir) / f'reference.{suffix}'
+    getattr(injected_vgr, f'save_{suffix}')(path)
+    vg = VertexGroup(path, refit=False)
+
+    np.testing.assert_allclose(vg.points, injected_vgr.points, atol=1e-6)
+    np.testing.assert_allclose(vg.planes, injected_vgr.planes, atol=1e-6)
+    # ungrouped points are loaded in arbitrary order
+    np.testing.assert_allclose(np.sort(vg.points_ungrouped, axis=0), injected_vgr.points_ungrouped, atol=1e-6)
+    assert len(vg.points_grouped) == len(injected_vgr.points_grouped)
+    for loaded, saved in zip(vg.points_grouped, injected_vgr.points_grouped):
+        np.testing.assert_allclose(loaded, saved, atol=1e-6)
+
+
+def test_reference_saved_normals(injected_vgr, tmpdir):
+    """Test that plane normals are saved by default, and estimated normals once available."""
+    path = Path(tmpdir) / 'reference.vg'
+    injected_vgr.save_vg(path)
+    expected = [plane[:3] for plane, group in zip(injected_vgr.planes, injected_vgr.points_grouped) for _ in group]
+    np.testing.assert_array_equal(read_vg_normals(path), np.concatenate([expected, np.zeros((3, 3))]))
+
+    injected_vgr.normals = np.random.rand(len(injected_vgr.points), 3)
+    injected_vgr.save_vg(path)
+    np.testing.assert_array_equal(read_vg_normals(path), injected_vgr.normals)
+
+
+@pytest.mark.parametrize('suffix', ['vg', 'bvg'])
+@pytest.mark.parametrize('refit', [True, False])
+def test_append_planes_round_trip(tmpdir, suffix, refit):
+    """Test that planes appended with and without points are saved and loaded with their own groups."""
+    data = Path(__file__).parent.parent / 'tutorials' / 'data' / 'test_points.vg'
+    vg = VertexGroup(data)
+    num_groups = len(vg.planes)
+    supported = np.array([[0.0, -7.0, 0.0], [1.0, -7.0, 0.0], [0.0, -7.0, 1.0]])
+    vg.append_planes([[0.0, 0.0, 1.0, 4.0]])
+    vg.append_planes([[0.0, 1.0, 0.0, 7.0]], [supported])
+
+    path = Path(tmpdir) / f'appended.{suffix}'
+    getattr(vg, f'save_{suffix}')(path)
+    loaded = VertexGroup(path, refit=refit)
+
+    assert [len(g) for g in loaded.points_grouped] == [len(g) for g in vg.points_grouped]
+    assert loaded.obbs.shape == (num_groups + 2, 4, 3)
+    np.testing.assert_allclose(loaded.planes[-2], [0, 0, 1, 4], atol=1e-6)
+    np.testing.assert_allclose(np.abs(loaded.planes[-1]), [0, 1, 0, 7], atol=1e-6)
+    np.testing.assert_allclose(loaded.points_grouped[-1], supported, atol=1e-6)
+
+    # bounds of a plane without points lie on the plane and span all points
+    np.testing.assert_allclose(loaded.obbs[-2][:, 2], -4, atol=1e-6)
+    np.testing.assert_allclose(loaded.aabbs[-2], VertexGroup._points_bound(loaded.points))
+
+
+def test_inject_points_twice(injected_vgr):
+    """Test that no point is lost when injected near points left ungrouped by a previous injection."""
+    injected_vgr.normals = np.zeros_like(injected_vgr.points)
+    previous = injected_vgr.points_ungrouped.copy()
+    num_points = len(injected_vgr.points)
+    near = injected_vgr.points_grouped[2][:4] + 0.001
+    injected_vgr.inject_points(np.concatenate([previous + 0.001, near]), overwrite=False)
+    assert len(injected_vgr.points) == num_points + len(previous) + len(near)
+    np.testing.assert_array_equal(injected_vgr.points_ungrouped, np.concatenate([previous, previous + 0.001]))
+    assert injected_vgr.normals is None
+
+    injected_vgr.inject_points(previous + 0.002)
+    np.testing.assert_array_equal(injected_vgr.points_ungrouped, previous + 0.002)
+
+
+@pytest.mark.parametrize('refit', [True, False])
+def test_normalise_planes_from_file(injected_vgr, tmpdir, refit):
+    """Test that plane parameters taken from the file follow the normalised points."""
+    injected_vgr.inject_points(injected_vgr.points_grouped[0] + 0.0, pseudo_size=1)
+    path = Path(tmpdir) / 'few.vg'
+    injected_vgr.save_vg(path)
+    vg = VertexGroup(path, refit=refit)
+
+    def distances():
+        return [np.abs(group @ plane[:3] + plane[3]).max() for plane, group in zip(vg.planes, vg.points_grouped)]
+
+    original = np.array(distances())
+    vg.normalise_from_centroid_and_scale(centroid=[1.0, 2.0, 3.0], scale=2.0)
+    np.testing.assert_allclose(distances(), original / 2, atol=1e-6)
+    extent = np.ptp(vg.points, axis=0).max()
+    vg.normalise_to_centroid_and_scale(centroid=(3.0, 2.0, 1.0), scale=0.5)
+    np.testing.assert_allclose(distances(), original / 2 / (extent * 0.5), atol=1e-6)
+    vg.normalise_from_centroid_and_scale(centroid=[-1.0, 4.0, 2.0], scale=0.25)
+    np.testing.assert_allclose(distances(), original / 2 / (extent * 0.5) / 0.25, atol=1e-6)
+
+
+def test_skip_unspecified_plane_with_few_points(injected_vgr, tmpdir):
+    """Test that a group is skipped if its plane can neither be fitted nor read from the file."""
+    path = Path(tmpdir) / 'unspecified.vg'
+    num_groups = len(injected_vgr.planes)
+    injected_vgr.append_planes([[0.0, 0.0, 1.0, 0.0]], [[[0.0, 0.0, 0.0]]])
+    injected_vgr.planes[-1] = 0
+    injected_vgr.save_vg(path)
+    assert len(VertexGroup(path).planes) == num_groups
+
+
+@pytest.mark.parametrize('suffix', ['vg', 'bvg'])
+def test_append_planes_after_estimated_normals(injected_vgr, tmpdir, suffix):
+    """Test that a reference with estimated normals can be saved and loaded after appending planes."""
+    injected_vgr.normals = np.random.rand(len(injected_vgr.points), 3)
+    injected_vgr.append_planes([[0.0, 1.0, 0.0, 7.0]])
+    assert injected_vgr.normals is not None  # no points added, still valid
+
+    supported = np.array([[0.0, 0.0, -4.0], [1.0, 0.0, -4.0], [0.0, 1.0, -4.0]])
+    injected_vgr.append_planes([[0.0, 0.0, 1.0, 4.0]], [supported])
+    path = Path(tmpdir) / f'appended.{suffix}'
+    getattr(injected_vgr, f'save_{suffix}')(path)
+    loaded = VertexGroup(path, refit=False)
+    np.testing.assert_allclose(loaded.planes, injected_vgr.planes, atol=1e-6)
+    np.testing.assert_allclose(loaded.points_grouped[-1], supported)
+    np.testing.assert_allclose(np.sort(loaded.points_ungrouped, axis=0), injected_vgr.points_ungrouped)
+    if suffix == 'vg':
+        assert len(read_vg_normals(path)) == len(loaded.points)
+
+
+def test_normalise_appended_planes():
+    """Test that planes appended with and without points are kept and normalised along with the points."""
+    data = Path(__file__).parent.parent / 'tutorials' / 'data' / 'test_points.vg'
+    vg, reference = VertexGroup(data), VertexGroup(data)
+    supported = np.array([[0.0, -7.0, 0.0], [1.0, -7.0, 0.0], [0.0, -7.0, 1.0]])
+    vg.append_planes([[0.0, 1.0, 0.0, 7.0]], [supported])
+    vg.append_planes([[0.0, 0.0, 2.0, 8.0]])  # z = -4
+    on_plane = np.array([[1.0, 2.0, -4.0]])
+
+    def check():
+        num_groups = len(reference.planes)
+        assert len(vg.planes) == len(vg.aabbs) == len(vg.obbs) == len(vg.points_grouped) == num_groups + 2
+        np.testing.assert_allclose(vg.aabbs[-2], VertexGroup._points_bound(supported), atol=1e-9)
+        np.testing.assert_allclose(vg.aabbs[-1], VertexGroup._points_bound(vg.points))
+        for plane, obb in zip(vg.planes[-2:], vg.obbs[-2:]):
+            np.testing.assert_allclose(obb @ plane[:3] + plane[3], 0, atol=1e-9)
+        np.testing.assert_array_equal(vg.planes[:num_groups], reference.planes)
+        np.testing.assert_allclose(vg.points_grouped[-2], supported, atol=1e-9)
+        assert len(vg.points_grouped[-1]) == 0
+        for plane, points in zip(vg.planes[-2:], (supported, on_plane)):
+            np.testing.assert_allclose(points @ plane[:3] + plane[3], 0, atol=1e-9)
+
+    for centroid, scale in (([1.0, 2.0, 3.0], 2.0), ([-1.0, 0.5, 4.0], 0.25)):
+        vg.normalise_from_centroid_and_scale(centroid, scale)
+        reference.normalise_from_centroid_and_scale(centroid, scale)
+        supported, on_plane = (supported - centroid) / scale, (on_plane - centroid) / scale
+        check()
+
+    extent = np.ptp(vg.points, axis=0)
+    center = vg.points.min(axis=0) + extent / 2
+    vg.normalise_to_centroid_and_scale((3.0, 2.0, 1.0), 0.5)
+    reference.normalise_to_centroid_and_scale((3.0, 2.0, 1.0), 0.5)
+    supported, on_plane = ((x - center) / (extent.max() * 0.5) + (3.0, 2.0, 1.0) for x in (supported, on_plane))
+    check()
+
+    # reprocessing starts over from the file
+    vg.process()
+    assert len(vg.planes) == len(reference.planes)
+    vg.normalise_to_centroid_and_scale()
+    assert len(vg.planes) == len(reference.planes)
+
+
+def test_appended_planes_to_cell_complex():
+    """Test that appended planes go through refinement, prioritisation and construction of the cell complex."""
+    vg = VertexGroup(Path(__file__).parent.parent / 'tutorials' / 'data' / 'test_points.vg')
+    num_planes = len(vg.planes) + 4
+
+    def append():
+        # an oblique plane through the center without points, and a vertical one with points
+        low, high = vg.points.min(axis=0), vg.points.max(axis=0)
+        center = (low + high) / 2
+        normal = np.array([0.6, 0.64, 0.48])
+        x = center[0] + 0.1 * (high - low)[0]
+        supported = np.array([[x, low[1], low[2]], [x, high[1], low[2]], [x, high[1], high[2]]])
+        vg.append_planes([[*normal, -normal @ center]])
+        vg.append_planes([[1.0, 0.0, 0.0, -x]], [supported])
+
+    append()
+    vg.normalise_to_centroid_and_scale()
+    append()
+
+    assert len(vg.planes) == len(vg.aabbs) == len(vg.obbs) == len(vg.points_grouped) == num_planes
+    # negligible thresholds such that no planes are merged
+    cell_complex = CellComplex(vg.planes, vg.aabbs, vg.obbs, vg.points_grouped, quiet=True)
+    cell_complex.refine_planes(theta=1e-9, epsilon=1e-9)
+    cell_complex.prioritise_planes()
+    assert cell_complex.num_planes == num_planes
+    cell_complex.construct()
+    np.testing.assert_allclose(sum(cell_complex.volumes()),
+                               np.prod(np.ptp(np.array(cell_complex.initial_bound, dtype=float), axis=0)), rtol=1e-6)
+
+    # default thresholds
+    cell_complex = CellComplex(vg.planes, vg.aabbs, vg.obbs, vg.points_grouped, quiet=True)
+    cell_complex.refine_planes()
+    assert len(cell_complex.planes) == len(cell_complex.aabbs) == len(cell_complex.obbs) == len(cell_complex.points)
+    normals = np.abs(cell_complex.planes[:, :3] @ [0.6, 0.64, 0.48])
+    assert np.isclose(normals, 1).any()  # not dropped without points
